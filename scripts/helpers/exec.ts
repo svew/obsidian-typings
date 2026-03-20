@@ -1,11 +1,48 @@
+import type {
+  PackageJson,
+  Promisable,
+  UndefinedOnPartialDeep
+} from 'type-fest';
+
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import {
+  readFile,
+  writeFile
+} from 'node:fs/promises';
+import {
   dirname,
-  join
+  join,
+  resolve as posixResolve
 } from 'node:path/posix';
 import process from 'node:process';
 
+export type CommandPart = ExecArg | string;
+
+/**
+ * Options for {@link editJson}.
+ */
+export interface EditJsonOptions {
+  /**
+   * If `true`, skips editing if the file does not exist.
+   */
+  readonly shouldSkipIfMissing?: boolean;
+}
+
+export interface EditPackageJsonOptions {
+  /**
+   * A current working folder where `package.json` is located.
+   */
+  readonly cwd?: string;
+
+  /**
+   * If `true`, skips editing if the file does not exist.
+   */
+  readonly shouldSkipIfMissing?: boolean;
+}
+export interface ExecArg {
+  batchedArgs: string[];
+}
 export interface ExecOption {
   readonly cwd?: string;
   readonly isQuiet?: boolean;
@@ -20,11 +57,172 @@ export interface ExecResult {
   exitCode: null | number;
   exitSignal: NodeJS.Signals | null;
   stderr: string;
+  stdout: string;
 }
 
-export async function exec(command: string | string[], options?: { withDetails?: false } & ExecOption): Promise<string>;
-export function exec(command: string | string[], options: { withDetails: true } & ExecOption): Promise<ExecResult>;
-export function exec(command: string | string[], options: ExecOption = {}): Promise<ExecResult | string> {
+export interface PackageLockJson extends Partial<PackageJson> {
+  /**
+   * Packages in the `package-lock.json` file.
+   */
+  packages?: Record<string, PackageJson>;
+}
+
+interface ExecDetailedOptions extends ExecOption {
+  withDetails: true;
+}
+interface ExecSimpleOptions extends ExecOption {
+  withDetails?: false;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters -- The generic type is better for the strong typing.
+export async function editJson<T>(
+  path: string,
+  editFn: (data: T) => Promisable<void>,
+  options: EditJsonOptions = {}
+): Promise<void> {
+  const {
+    shouldSkipIfMissing
+  } = options;
+  if (shouldSkipIfMissing && !existsSync(path)) {
+    return;
+  }
+  const data = await readJson<T>(path);
+  await editFn(data);
+  await writeJson(path, data);
+}
+export async function editPackageJson(
+  editFn: (packageJson: PackageJson) => Promisable<void>,
+  options: EditPackageJsonOptions = {}
+): Promise<void> {
+  const {
+    cwd,
+    shouldSkipIfMissing
+  } = options;
+  await editJson<PackageJson>(getPackageJsonPath(cwd), editFn, normalizeOptionalProperties<EditJsonOptions>({ shouldSkipIfMissing }));
+}
+export async function editPackageLockJson(
+  editFn: (packageLockJson: PackageLockJson) => Promisable<void>,
+  options: EditPackageJsonOptions = {}
+): Promise<void> {
+  const {
+    cwd,
+    shouldSkipIfMissing
+  } = options;
+  await editJson<PackageJson>(getPackageLockJsonPath(cwd), editFn, normalizeOptionalProperties<EditJsonOptions>({ shouldSkipIfMissing }));
+}
+
+export function ensureNonNullable<T>(value: null | T | undefined, errorMessage: string): T {
+  if (value === null || value === undefined) {
+    throw new Error(errorMessage);
+  }
+
+  return value;
+}
+export async function execFromRoot(command: CommandPart[] | string, options?: ExecSimpleOptions): Promise<string>;
+export function execFromRoot(command: CommandPart[] | string, options: ExecDetailedOptions): Promise<ExecResult>;
+export function execFromRoot(command: CommandPart[] | string, options: ExecOption = {}): Promise<ExecResult | string> {
+  let root = getRootFolder(options.cwd);
+
+  if (!root) {
+    if (options.shouldFailIfCalledFromOutsideRoot ?? true) {
+      throw new Error('Could not find root folder');
+    }
+
+    root = options.cwd ?? process.cwd();
+  }
+
+  if (options.shouldIncludeDetails) {
+    return exec(command, { ...options, cwd: root, shouldIncludeDetails: true });
+  }
+
+  return exec(command, { ...options, cwd: root, shouldIncludeDetails: false });
+}
+
+export function getPackageJsonPath(cwd?: string): string {
+  return ensureNonNullable(resolvePathFromRoot('package.json', cwd), 'Could not determine the package.json path');
+}
+
+export function getPackageLockJsonPath(cwd?: string): string {
+  return ensureNonNullable(resolvePathFromRoot('package-lock.json', cwd), 'Could not determine the package-lock.json path');
+}
+
+export function getRootFolder(cwd?: string): null | string {
+  let currentFolder = toPosixPath(cwd ?? process.cwd());
+  while (currentFolder !== '.' && currentFolder !== '/') {
+    if (existsSync(join(currentFolder, 'package.json'))) {
+      return toPosixPath(currentFolder);
+    }
+    currentFolder = dirname(currentFolder);
+  }
+
+  return null;
+}
+
+export function normalizeOptionalProperties<T>(obj: UndefinedOnPartialDeep<T>): T {
+  return obj as T;
+}
+
+export async function readJson<T>(path: string): Promise<T> {
+  return JSON.parse(await readFile(path, 'utf-8')) as T;
+}
+
+export async function readPackageJson(cwd?: string): Promise<PackageJson> {
+  return await readJson<PackageJson>(getPackageJsonPath(cwd));
+}
+
+export function resolvePathFromRoot(path: string, cwd?: string): null | string {
+  const rootFolder = getRootFolder(cwd);
+  if (!rootFolder) {
+    return null;
+  }
+
+  return resolveSafe(rootFolder, path);
+}
+
+export function toCommandLine(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (/[\s"\n]/.test(arg)) {
+        let escapedArg = arg;
+        escapedArg = escapedArg.replaceAll(/"/g, '\\"');
+        escapedArg = escapedArg.replaceAll(/\n/g, '\\n');
+        return `"${escapedArg}"`;
+      }
+      return arg;
+    })
+    .join(' ');
+}
+
+export async function writeJson(path: string, data: unknown): Promise<void> {
+  await writeFile(path, `${toJson(data)}\n`);
+}
+
+async function exec(command: CommandPart[] | string, options?: ExecSimpleOptions): Promise<string>;
+async function exec(command: CommandPart[] | string, options: ExecDetailedOptions): Promise<ExecResult>;
+async function exec(command: CommandPart[] | string, options: ExecOption = {}): Promise<ExecResult | string> {
+  if (Array.isArray(command)) {
+    const batchResult = handleBatchedCommand(command, options);
+    if (batchResult) {
+      return batchResult;
+    }
+    command = toCommandLine(command.filter((part): part is string => typeof part === 'string'));
+  }
+
+  const maxCommandLength = getMaxCommandLength();
+  if (command.length > maxCommandLength) {
+    return Promise.reject(
+      new Error(
+        `Command line is too long (${String(command.length)} chars, max ${
+          String(maxCommandLength)
+        } on ${process.platform}). Consider using ExecArg with batchedArgs.`
+      )
+    );
+  }
+
+  return execString(command, options);
+}
+
+function execString(command: string, options: ExecOption = {}): Promise<ExecResult | string> {
   const {
     cwd = process.cwd(),
     isQuiet: quiet = false,
@@ -32,9 +230,6 @@ export function exec(command: string | string[], options: ExecOption = {}): Prom
     shouldIncludeDetails: withDetails = false,
     stdin = ''
   } = options;
-  if (Array.isArray(command)) {
-    command = toCommandLine(command);
-  }
 
   return new Promise((resolve, reject) => {
     const child = spawn(command, [], {
@@ -114,6 +309,102 @@ export function exec(command: string | string[], options: ExecOption = {}): Prom
   });
 }
 
+async function executeBatches(baseCommand: string, batches: string[][], options: ExecOption): Promise<ExecResult | string> {
+  const results: string[] = [];
+
+  for (const batch of batches) {
+    const batchCommand = `${baseCommand} ${batch.join(' ')}`;
+    const result = await execString(batchCommand, options);
+    if (typeof result === 'string') {
+      results.push(result);
+    }
+  }
+
+  if (options.shouldIncludeDetails) {
+    return { exitCode: 0, exitSignal: null, stderr: '', stdout: results.join('\n') } as ExecResult;
+  }
+
+  return results.join('\n');
+}
+
+function getMaxCommandLength(): number {
+  const WINDOWS_MAX_COMMAND_LENGTH = 8191;
+  const UNIX_MAX_COMMAND_LENGTH = 131072;
+  return process.platform === 'win32' ? WINDOWS_MAX_COMMAND_LENGTH : UNIX_MAX_COMMAND_LENGTH;
+}
+
+function handleBatchedCommand(parts: CommandPart[], options: ExecOption): Promise<ExecResult | string> | undefined {
+  const execArgs = parts.filter(isExecArg);
+  if (execArgs.length === 0) {
+    return undefined;
+  }
+  if (execArgs.length > 1) {
+    return Promise.reject(new Error('Only one ExecArg with batchedArgs is allowed per command'));
+  }
+
+  const execArg = execArgs[0];
+  if (!execArg) {
+    return undefined;
+  }
+
+  const staticParts = parts.filter((part): part is string => typeof part === 'string');
+  const baseCommand = toCommandLine(staticParts);
+  const maxCommandLength = getMaxCommandLength();
+
+  const fullCommand = `${baseCommand} ${execArg.batchedArgs.join(' ')}`;
+  if (fullCommand.length <= maxCommandLength) {
+    return execString(fullCommand, options);
+  }
+
+  const batches: string[][] = [];
+  let currentBatch: string[] = [];
+
+  for (const arg of execArg.batchedArgs) {
+    const tentative = `${baseCommand} ${[...currentBatch, arg].join(' ')}`;
+    if (tentative.length > maxCommandLength) {
+      if (currentBatch.length === 0) {
+        return Promise.reject(
+          new Error(
+            `Cannot split command into batches: a single argument (${String(arg.length)} chars) plus the base command (${
+              String(baseCommand.length)
+            } chars) exceeds the max command length (${String(maxCommandLength)}).`
+          )
+        );
+      }
+      batches.push(currentBatch);
+      currentBatch = [arg];
+    } else {
+      currentBatch.push(arg);
+    }
+  }
+  if (currentBatch.length > 0) {
+    batches.push(currentBatch);
+  }
+
+  return executeBatches(baseCommand, batches, options);
+}
+
+function isExecArg(part: CommandPart): part is ExecArg {
+  return typeof part === 'object' && 'batchedArgs' in part;
+}
+
+function resolveSafe(...pathSegments: string[]): string {
+  let path = posixResolve(...pathSegments);
+  path = toPosixPath(path);
+  const WINDOWS_POSIX_LIKE_PATH_REG_EXP = /[a-zA-Z]:\/[^:]*$/;
+  const match = WINDOWS_POSIX_LIKE_PATH_REG_EXP.exec(path);
+  return match?.[0] ?? path;
+}
+
+function toJson(data: unknown): string {
+  const INDENT = 2;
+  return JSON.stringify(data, null, INDENT);
+}
+
+function toPosixPath(path: string): string {
+  return path.replaceAll('\\', '/');
+}
+
 function trimEnd(str: string, suffix: string, shouldValidate?: boolean): string {
   if (str.endsWith(suffix)) {
     return str.slice(0, -suffix.length);
@@ -124,54 +415,4 @@ function trimEnd(str: string, suffix: string, shouldValidate?: boolean): string 
   }
 
   return str;
-}
-
-export function toCommandLine(args: string[]): string {
-  return args
-    .map((arg) => {
-      if (/[\s"\n]/.test(arg)) {
-        let escapedArg = arg;
-        escapedArg = escapedArg.replaceAll(/"/g, '\\"');
-        escapedArg = escapedArg.replaceAll(/\n/g, '\\n');
-        return `"${escapedArg}"`;
-      }
-      return arg;
-    })
-    .join(' ');
-}
-
-export async function execFromRoot(command: string | string[], options?: { withDetails?: false } & ExecOption): Promise<string>;
-export function execFromRoot(command: string | string[], options: { withDetails: true } & ExecOption): Promise<ExecResult>;
-export function execFromRoot(command: string | string[], options: ExecOption = {}): Promise<ExecResult | string> {
-  let root = getRootFolder(options.cwd);
-
-  if (!root) {
-    if (options.shouldFailIfCalledFromOutsideRoot ?? true) {
-      throw new Error('Could not find root folder');
-    }
-
-    root = options.cwd ?? process.cwd();
-  }
-
-  if (options.shouldIncludeDetails) {
-    return exec(command, { ...options, cwd: root, shouldIncludeDetails: true });
-  }
-
-  return exec(command, { ...options, cwd: root, shouldIncludeDetails: false });
-}
-
-function getRootFolder(cwd?: string): null | string {
-  let currentFolder = toPosixPath(cwd ?? process.cwd());
-  while (currentFolder !== '.' && currentFolder !== '/') {
-    if (existsSync(join(currentFolder, 'package.json'))) {
-      return toPosixPath(currentFolder);
-    }
-    currentFolder = dirname(currentFolder);
-  }
-
-  return null;
-}
-
-function toPosixPath(path: string): string {
-  return path.replaceAll('\\', '/');
 }
